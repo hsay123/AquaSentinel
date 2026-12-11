@@ -240,18 +240,22 @@ def detect_anomalies(
 
         statistical_flag = len(statistical_indices) > 0
 
-        # 2. Isolation Forest
+        # 2. Isolation Forest, scored against the feature order it was fitted on.
         if_score = None
         if_flag = False
-        feature_cols = ["ndti", "ndci", "fai", "texture_score"]
-        features = row[feature_cols].values.astype(float)
-
-        if if_model is not None and not np.any(pd.isna(features)):
-            if_score = compute_if_score(if_model, features)
-            # IsolationForest: negative score = anomaly
-            # Use a threshold around the contamination boundary
-            if if_score < -0.1:  # Roughly corresponds to contamination threshold
-                if_flag = True
+        if if_model is not None:
+            if_features = getattr(if_model, "aquasentinel_features_", None)
+            if if_features is None:
+                if_features = [c for c in IF_FEATURE_CANDIDATES if c in row.index]
+            values = pd.to_numeric(row[if_features], errors="coerce").to_numpy(dtype=float)
+            # A row missing any fitted feature gets no Isolation Forest score at
+            # all. Imputing one and reporting it would manufacture confidence.
+            if values.size and not np.any(pd.isna(values)) and np.all(np.isfinite(values)):
+                if_score = compute_if_score(if_model, values)
+                # IsolationForest: negative score = anomaly
+                # Use a threshold around the contamination boundary
+                if if_score < -0.1:  # Roughly corresponds to contamination threshold
+                    if_flag = True
 
         # 3. Fusion logic
         if statistical_flag:
