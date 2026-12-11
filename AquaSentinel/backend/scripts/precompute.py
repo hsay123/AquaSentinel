@@ -33,7 +33,13 @@ from backend.pipeline.indices import compute_all_indices, texture_anomaly_numpy
 from backend.pipeline.geometry_store import ZoneGeometryStore, water_boundary_area_m2
 from backend.pipeline.timeseries_store import TimeseriesStore, BaselineStore, Observation
 
-# Demo AOI configurations matching DEMO_AOIS.md
+# Demo AOI configurations matching DEMO_AOIS.md.
+#
+# `event_date` records the documented event these AOIs were chosen for. It is
+# *not* a date you can point an alert at: no event here has a same-day
+# acquisition in the cache, because Sentinel-2 revisits every ~5 days and cloud
+# filtering removes scenes. The `baseline_end` comments below explain how far
+# past each event the window was pushed to get usable imagery at all.
 DEMO_AOIS = {
     "yamuna-delhi": {
         "name": "Yamuna River, Delhi (Kalindi Kunj)",
@@ -73,7 +79,13 @@ DEMO_AOIS = {
         "baseline_start": date(2023, 1, 1),
         "baseline_end": date(2024, 4, 22),  # Up to the April 2024 bloom
         "event_date": date(2024, 4, 22),
-        "tiles": ["T44PLR"],
+        # NOTE: `tiles` was T44PLR, but the AOI as configured actually intersects
+        # T43QHV and T44QKE — which is why the store holds 13,307 rows for
+        # 7,007 unique (zone_id, date) pairs. Corrected here so the next reader
+        # is not misled, but nothing reads this field: `fetch_scenes` filters by
+        # geometry and the tiles are discovered, not declared. That is also why
+        # (zone_id, date) is not a unique key -- see timeseries_store's docstring.
+        "tiles": ["T43QHV", "T44QKE"],
     },
 }
 
@@ -241,14 +253,11 @@ def fetch_and_process_aoi(waterbody_id: str, config: dict) -> None:
             # Compute water mask for this scene
             wm_result = compute_water_mask_for_scene(scene, aoi_geom)
 
-            # Compute spectral indices
+            # Compute spectral indices. All four (ndti, ndci, fai, texture_score)
+            # are computed server-side and ride the same reduceRegions call.
             indices_img = compute_all_indices(scene, wm_result.water_mask)
 
-            # For texture, we need to fetch RGB locally
-            # This is a simplified version - in production, fetch RGB bands and compute texture
-            texture_data = None
-
-            # Aggregate all three indices over all zones in a single
+            # Aggregate all four indices over all zones in a single
             # server-side call, then fan the result out locally.
             zone_props = batch_reduce_zones(indices_img, zones)
             for zone in zones:
@@ -259,10 +268,11 @@ def fetch_and_process_aoi(waterbody_id: str, config: dict) -> None:
                 ndti = _value(props, "ndti")
                 ndci = _value(props, "ndci")
                 fai = _value(props, "fai")
+                texture = _value(props, "texture_score")
                 if ndti is None and ndci is None and fai is None:
                     continue
 
-                # One observation per zone per scene, carrying all three
+                # One observation per zone per scene, carrying all four
                 # indices, rather than one row per index.
                 all_observations.append(Observation(
                     waterbody_id=waterbody_id,
@@ -272,7 +282,7 @@ def fetch_and_process_aoi(waterbody_id: str, config: dict) -> None:
                     ndti=ndti,
                     ndci=ndci,
                     fai=fai,
-                    texture_score=None,  # Placeholder
+                    texture_score=texture,
                     cloud_pct=wm_result.water_fraction * 100,  # Approximate
                 ))
 
