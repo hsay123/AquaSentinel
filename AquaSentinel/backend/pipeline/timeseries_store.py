@@ -145,6 +145,16 @@ class TimeseriesStore:
 
         df = table.to_pandas()
 
+        # The Parquet `date` column is pa.date32(), but `to_pandas()` hands it
+        # back as *object* dtype holding datetime.date instances, not a
+        # datetime64 column. Comparing an object column against a pd.Timestamp
+        # is what raises:
+        #     TypeError: Cannot compare Timestamp with datetime.date
+        # on pandas 3.x. Normalise once here so every caller gets a real
+        # datetime64 column, and so comparisons are vectorised rather than
+        # falling back to element-wise Python comparisons.
+        df["date"] = pd.to_datetime(df["date"])
+
         # Filter by date range
         if start_date:
             df = df[df["date"] >= pd.Timestamp(start_date)]
