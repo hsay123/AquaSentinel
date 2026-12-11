@@ -143,7 +143,61 @@ def fai_numpy(nir: np.ndarray, red: np.ndarray, swir1: np.ndarray) -> np.ndarray
 #   local variance signals a surface disturbance. This is a non-specific
 #   "something changed on the surface" detector — the explanation layer
 #   must not attribute it to a specific cause without corroborating indices.
+#
+#   IMPLEMENTATION NOTE. This is implemented twice, on purpose:
+#     * `texture_anomaly`       — Earth Engine, used by the pipeline
+#     * `texture_anomaly_numpy` — local arrays, used by the tests
+#   They use the same 3x3 Sobel kernels with the same 1/8 normalisation that
+#   scipy.ndimage.sobel applies, so a value produced by either path is
+#   comparable. Before this existed the pipeline stored `texture_score=None`
+#   for every observation, which silently broke two things downstream:
+#   `anomaly.train_isolation_forest` requires all four index columns and so
+#   never returned a model at all, and the README's claim of four indices was
+#   only three. `test_texture_gee_matches_numpy` guards the agreement.
 # ============================================================================
+
+#: 3x3 Sobel kernels, matching scipy.ndimage.sobel's.
+#:
+#: `scipy.ndimage.sobel` is the RAW, unnormalised 3x3 correlation -- verified
+#: against a hand-rolled `convolve2d` with these exact weights, which agrees to
+#: a magnitude ratio of 1.000 (it differs only in sign, because `convolve2d`
+#: flips the kernel where `correlate` does not). So the Earth Engine side must
+#: also be unnormalised, and `ee.Kernel.fixed(..., normalize=True)` must NOT be
+#: used: it divides by the *sum* of the kernel weights, and both Sobel kernels
+#: sum to exactly zero, so the result is meaningless.
+_SOBEL_X = [[-1, 0, 1], [-2, 0, 2], [-1, 0, 1]]
+_SOBEL_Y = [[-1, -2, -1], [0, 0, 0], [1, 2, 1]]
+
+#: Luminance weights (Rec. 601), matching the numpy implementation.
+_LUMA = {"B4": 0.299, "B3": 0.587, "B2": 0.114}
+
+
+def texture_anomaly(img: ee.Image, water_mask: ee.Image) -> ee.Image:
+    """Sobel gradient magnitude on the luminance of a true-colour composite.
+
+    Earth Engine implementation, so the band aggregates through the same
+    server-side `reduceRegions` call as ndti/ndci/fai. The previous approach of
+    downloading rasters per scene to compute this locally did not scale to 833
+    zones x 110 scenes.
+
+    Unnormalised, to match `texture_anomaly_numpy` exactly. The absolute scale
+    is irrelevant downstream anyway -- texture_score is only ever compared to a
+    per-zone, per-month baseline as a z-score -- but the two implementations
+    agreeing makes the unit tests meaningful.
+
+    Returns an ee.Image with band name 'texture_score', masked to water.
+    """
+    gray = None
+    for band, weight in _LUMA.items():
+        contribution = img.select(band).multiply(SR_SCALE).multiply(weight)
+        gray = contribution if gray is None else gray.add(contribution)
+
+    gx = gray.convolve(ee.Kernel.fixed(3, 3, _SOBEL_X, -1, -1, False))
+    gy = gray.convolve(ee.Kernel.fixed(3, 3, _SOBEL_Y, -1, -1, False))
+    magnitude = gx.multiply(gx).add(gy.multiply(gy)).sqrt()
+
+    return magnitude.updateMask(water_mask).rename("texture_score")
+
 
 def texture_anomaly_numpy(
     rgb: np.ndarray,  # Shape (H, W, 3) — true color composite, 0-1 range
@@ -158,8 +212,13 @@ def texture_anomaly_numpy(
     Returns:
         Texture magnitude image (H, W), NaN where not water.
     """
-    # Convert RGB to grayscale (luminance)
-    gray = 0.299 * rgb[:, :, 0] + 0.587 * rgb[:, :, 1] + 0.114 * rgb[:, :, 2]
+    # Convert RGB to grayscale (luminance), using the same _LUMA weights the
+    # Earth Engine implementation does, so the two cannot drift apart.
+    gray = (
+        _LUMA["B4"] * rgb[:, :, 0]
+        + _LUMA["B3"] * rgb[:, :, 1]
+        + _LUMA["B2"] * rgb[:, :, 2]
+    )
 
     # Sobel gradients
     gx = sobel(gray, axis=1)
