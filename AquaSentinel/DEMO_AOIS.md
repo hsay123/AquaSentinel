@@ -3,6 +3,25 @@
 **Locked on:** 2026-09-26  
 **Selection criteria:** Each AOI has a documented, dated, public-record water-quality event + verified Sentinel-2 L2A coverage for ≥12 months prior to the event date.
 
+> ## ⚠️ These events are NOT observable in the shipped cache
+>
+> Every AOI below was chosen because a real event happened there. **None of those
+> events has a same-day Sentinel-2 acquisition in `data/timeseries/`.** Reasons:
+>
+> - Sentinel-2 revisits on a ~5-day cycle, so most dates simply have no pass.
+> - `fetch_scenes` filters on `CLOUDY_PIXEL_PERCENTAGE <= 30`, and the nearest
+>   revisits to these events are cloudy at these specific AOIs.
+>
+> Measured for the Yamuna 2023-09-10 foam event: nearest usable acquisitions are
+> **2023-09-01 and 2023-09-21** — 9 and 11 days away.
+>
+> **Consequence:** this file justifies *why these AOIs are worth monitoring* and
+> is the source for the AOI geometry. It is **not** a list of dates the demo can
+> point an alert at. `DEMO_SCRIPT.md` therefore walks real cached observations
+> (e.g. Yamuna 2023-10-01 at +2.7σ) and states plainly that no alert in the
+> cache is tied to a confirmed sampling event. If you re-ingest and a same-day
+> scene does appear, update both files together.
+
 ---
 
 ## AOI 1 — Yamuna River, Delhi (Kalindi Kunj Reach)
