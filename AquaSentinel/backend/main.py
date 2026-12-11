@@ -11,7 +11,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
 from backend.gee_client import GeeUnavailableError, diagnose, initialize as gee_initialize
-from backend.routers import waterbody, alerts, ingest, renders
+from backend.routers import waterbody, alerts, ingest, renders, predictions
 from backend.routers.waterbody import DATA_ROOT
 
 logger = logging.getLogger("aquasentinel")
@@ -117,6 +117,7 @@ app.include_router(waterbody.router)
 app.include_router(alerts.router)
 app.include_router(ingest.router)
 app.include_router(renders.router)
+app.include_router(predictions.router)
 
 # Rendered Sentinel-2 PNGs. Mounted on a separate path from the /renders API
 # prefix on purpose: with FastAPI 0.141 an included router claims its prefix and
