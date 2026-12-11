@@ -122,17 +122,37 @@ def train_isolation_forest(
     history_df: pd.DataFrame,
     contamination: float = 0.05,
     random_state: int = 42,
+    feature_cols: Optional[list[str]] = None,
 ) -> Optional[IsolationForest]:
     """Train IsolationForest on historical multivariate data.
 
-    Uses [ndti, ndci, fai, texture_score] as features.
-    Only trains on rows where all 4 features are present (clean history).
+    Fitted on the subset of `IF_FEATURE_CANDIDATES` that this history actually
+    populates (see `select_if_features`). Rows missing any of the chosen
+    features are dropped for fitting only -- at inference `detect_anomalies`
+    simply skips the Isolation Forest score for an incomplete row rather than
+    imputing a value and reporting a confident number.
+
+    Returns None when fewer than `IF_MIN_FEATURES` columns or fewer than
+    `IF_MIN_ROWS` complete rows are available.
     """
-    feature_cols = ["ndti", "ndci", "fai", "texture_score"]
+    if feature_cols is None:
+        feature_cols = select_if_features(history_df)
+    if len(feature_cols) < IF_MIN_FEATURES:
+        logger.warning(
+            "Isolation Forest skipped: only %d usable feature column(s) %s "
+            "(need %d). A single index cannot support a multivariate outlier test.",
+            len(feature_cols), feature_cols, IF_MIN_FEATURES,
+        )
+        return None
+
     clean = history_df[feature_cols].dropna()
 
-    if len(clean) < 20:
+    if len(clean) < IF_MIN_ROWS:
         # Not enough clean history to train reliably
+        logger.info(
+            "Isolation Forest skipped for this zone: %d complete rows over %s "
+            "(need %d).", len(clean), feature_cols, IF_MIN_ROWS,
+        )
         return None
 
     # IsolationForest expects anomaly fraction; we use a small contamination
@@ -144,6 +164,13 @@ def train_isolation_forest(
         n_jobs=-1,
     )
     model.fit(clean)
+    # Stash the feature order on the model so inference cannot silently score
+    # against a different column order than the one it was fitted on.
+    model.aquasentinel_features_ = list(feature_cols)
+    logger.info(
+        "Isolation Forest fitted on %d rows x %d features %s",
+        len(clean), len(feature_cols), feature_cols,
+    )
     return model
 
 
