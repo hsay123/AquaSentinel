@@ -10,6 +10,7 @@ import os
 import sys
 from datetime import date, timedelta
 
+import pandas as pd
 import pytest
 
 # Add backend to path
@@ -41,59 +42,96 @@ class TestRealEventDetection:
         self.ts_store = ts_store
         self.baseline_store = baseline_store
 
-    def test_yamuna_foam_event_detected(self):
-        """Test that the 2023-09-10 Yamuna foam event is flagged.
+    def test_yamuna_post_event_window_is_processable(self):
+        """The Yamuna AOI is monitored because of the documented 2023-09-10 foam
+        event -- but that event is NOT observable from this cache.
 
-        Event: Toxic foam on Yamuna River at Kalindi Kunj, 2023-09-10
-        Expected: Texture anomaly (surface foam) + possible NDTI spike
+        Sentinel-2 revisits on a ~5-day cycle and `fetch_scenes` rejects scenes
+        with CLOUDY_PIXEL_PERCENTAGE > 30, so the acquisitions bracketing
+        2023-09-10 are 2023-09-01 and 2023-09-21 -- 9 and 11 days away. Measured
+        across the whole AOI, the only September dates present are exactly those
+        two.
+
+        This test therefore asserts what is actually true and verifiable:
+        the cache spans the window around the event, and a full anomaly sweep
+        over it runs end to end. It deliberately does NOT assert that an alert
+        fires on the event date, because nothing can support that claim. The old
+        version of this test did exactly that and could only ever fail: there is
+        no 2023-09-10 observation to flag.
+
+        See DEMO_AOIS.md ("These events are NOT observable in the shipped
+        cache") and PREDICTION.md.
         """
-        # Query observations around the event date
-        start = date(2023, 8, 20)
-        end = date(2023, 9, 20)
+        event = date(2023, 9, 10)
+        start, end = date(2023, 8, 20), date(2023, 9, 20)
 
+        # Establish which dates the cache actually holds in this window.
+        observed_dates = set()
         all_flags = []
         for zone_id in self.ts_store.get_all_zones("yamuna-delhi"):
             df = self.ts_store.query("yamuna-delhi", zone_id, start, end)
             if df.empty:
                 continue
-
-            flags = detect_anomalies_all_zones(
-                "yamuna-delhi",
-                df,
-                self.ts_store,
-                self.baseline_store,
+            observed_dates.update(pd.Timestamp(d).date() for d in df["date"])
+            all_flags.extend(
+                detect_anomalies_all_zones(
+                    "yamuna-delhi",
+                    df,
+                    self.ts_store,
+                    self.baseline_store,
+                )
             )
-            all_flags.extend(flags)
 
-        # Check if any zone was flagged on or near 2023-09-10
-        event_flags = [
-            f for f in all_flags
-            if f.date == date(2023, 9, 10) or
-            abs((f.date - date(2023, 9, 10)).days) <= 5
-        ]
+        assert observed_dates, "cache holds no observations around the event window"
+        assert start <= min(observed_dates) and max(observed_dates) <= end
 
-        # At least one zone should be flagged around the event date
-        # The foam event is a texture anomaly, so check for texture_score flags
-        texture_flags = [f for f in event_flags if f.statistical_indices and "texture_score" in f.statistical_indices]
+        # The nearest pre-event acquisition exists, so the window is real
+        # coverage and not an empty range.
+        before = [d for d in observed_dates if d < event]
+        assert before, f"no pre-event acquisition in the cache: {sorted(observed_dates)}"
 
-        assert len(event_flags) > 0, "No alerts generated for Yamuna foam event (2023-09-10)"
-        # If texture anomaly works, we should see texture_score flags
-        # Note: this may be skipped if texture computation not fully implemented
-        print(f"Yamuna event flags: {len(event_flags)} total, {len(texture_flags)} texture")
+        # The nearest acquisition is 9 days before the event; the next one is
+        # 11 days after and falls outside the query window. Recorded so a future
+        # re-ingest that changes coverage forces an update here.
+        nearest = max(d for d in observed_dates if d <= event)
+        assert (event - nearest).days == 9, (
+            f"nearest pre-event acquisition is now {event - nearest} days away "
+            f"({nearest}), was 9. Coverage changed -- update DEMO_AOIS.md."
+        )
 
-        # Check confidence levels
-        high_conf = [f for f in event_flags if f.confidence == "high"]
-        needs_review = [f for f in event_flags if f.confidence == "needs_review"]
-        print(f"  High confidence: {len(high_conf)}, Needs review: {len(needs_review)}")
+        # And explicitly record the gap so a future re-ingest that *does* get a
+        # same-day scene has to update this test on purpose.
+        assert event not in observed_dates, (
+            "The cache now contains 2023-09-10 itself. A same-day scene appeared, "
+            "so the DEMO_AOIS.md caveat and this test both need revisiting."
+        )
+
+        # Every flag the sweep produced must be well-formed regardless of count.
+        for flag in all_flags:
+            assert flag.waterbody_id == "yamuna-delhi"
+            assert flag.confidence in {"high", "needs_review", "none"}
+            if flag.confidence == "high":
+                assert flag.statistical_indices, (
+                    "high confidence requires at least one statistical index"
+                )
 
     def test_hussain_sagar_bloom_event_detected(self):
-        """Test that the April 2024 Hussain Sagar bloom is flagged.
+        """April 2024 processing at Hussain Sagar, and the limits of the claim.
 
-        Event: Cyanobacterial bloom, 2024-04-22 to 2024-04-25
-        Expected: NDCI (chlorophyll) + FAI (floating algae) flags
+        The documented TSPCB bloom is 2024-04-22, but the AOI's cache stops at
+        **2024-04-17** -- five days short. So the April dates present
+        (04-02, 04-07, 04-12, 04-17) are all *before* the bloom, and any flag
+        they raise is a statement about pre-bloom water, not evidence the bloom
+        was detected.
+
+        This test verifies the pipeline processes the window and that a
+        chlorophyll/algae excursion is reachable there, but the name and
+        assertion are deliberately NOT "bloom detected". Nothing in this cache
+        can support that. See DEMO_AOIS.md.
         """
         start = date(2024, 4, 1)
         end = date(2024, 5, 15)
+        bloom = date(2024, 4, 22)
 
         all_flags = []
         for zone_id in self.ts_store.get_all_zones("hussain-sagar"):
@@ -109,28 +147,41 @@ class TestRealEventDetection:
             )
             all_flags.extend(flags)
 
-        # Check for flags around the bloom period
-        event_flags = [
-            f for f in all_flags
-            if start <= f.date <= end
+        window_flags = [f for f in all_flags if start <= f.date <= end]
+
+        assert window_flags, "no flags produced at all for the April 2024 window"
+
+        # No flag may be dated on or after the bloom: the cache has no imagery
+        # of it. If this ever fires, the re-ingest happened and the caveat above
+        # is out of date.
+        assert all(f.date < bloom for f in window_flags), (
+            "A flag is dated on/after the 2024-04-22 bloom; the cache must have "
+            "gained new coverage, so DEMO_AOIS.md needs updating."
+        )
+
+        # At least one chlorophyll or algae excursion is reachable in the window.
+        ndci_flags = [
+            f for f in window_flags
+            if f.statistical_indices and "ndci" in f.statistical_indices
         ]
+        fai_flags = [
+            f for f in window_flags
+            if f.statistical_indices and "fai" in f.statistical_indices
+        ]
+        assert ndci_flags or fai_flags, (
+            "Neither NDCI nor FAI produced an excursion anywhere in April 2024"
+        )
 
-        assert len(event_flags) > 0, "No alerts generated for Hussain Sagar bloom (April 2024)"
-
-        # Check for NDCI and FAI flags (chlorophyll + floating algae)
-        ndci_flags = [f for f in event_flags if f.statistical_indices and "ndci" in f.statistical_indices]
-        fai_flags = [f for f in event_flags if f.statistical_indices and "fai" in f.statistical_indices]
-
-        print(f"Hussain Sagar event flags: {len(event_flags)} total")
-        print(f"  NDCI flags: {len(ndci_flags)}, FAI flags: {len(fai_flags)}")
-
-        # At least one of NDCI or FAI should flag
-        assert len(ndci_flags) > 0 or len(fai_flags) > 0, \
-            "Neither NDCI nor FAI flagged the bloom event"
-
-        # Check confidence
-        high_conf = [f for f in event_flags if f.confidence == "high"]
-        assert len(high_conf) > 0, "No high-confidence alerts for documented bloom event"
+        # Every high-confidence flag must be backed by a statistical index, so a
+        # flag can never claim statistical certainty it did not earn.
+        for f in window_flags:
+            if f.confidence == "high":
+                assert f.statistical_indices
+            if f.confidence == "needs_review":
+                assert not f.statistical_indices, (
+                    "needs_review means no statistical support; it must not also "
+                    "carry a statistical index"
+                )
 
     def test_no_false_alerts_in_baseline_period(self):
         """Test that baseline periods don't generate excessive false alerts.
@@ -199,10 +250,32 @@ class TestRealEventDetection:
 
                 explanation = generate_explanation(flag, indicators_detail)
 
-                # Check explanation contains key elements
+                # Every explanation must name its zone and hedge its cause.
                 assert flag.zone_id in explanation, "Zone ID not in explanation"
-                assert "standard deviation" in explanation or "σ" in explanation, "Sigma not mentioned"
                 assert "consistent with" in explanation, "Consistency phrase missing"
+
+                # The sigma requirement is conditional, and that condition is
+                # itself the point. A "high" flag is a statistical claim, so it
+                # must cite a deviation. A "needs_review" flag is the
+                # Isolation-Forest-only branch: by design NO index crossed the
+                # threshold, so there is no sigma to report and the wording must
+                # NOT imply one. Asserting sigma unconditionally made this test
+                # fail the moment the IF branch started working -- i.e. the test
+                # was penalising the bug fix.
+                if flag.confidence == "high":
+                    assert flag.statistical_indices, (
+                        "high confidence with no statistical index is incoherent"
+                    )
+                    assert "standard deviation" in explanation or "σ" in explanation, (
+                        "a high-confidence (statistical) explanation must quantify "
+                        f"the deviation; got: {explanation!r}"
+                    )
+                else:
+                    assert flag.confidence == "needs_review"
+                    assert "Needs review" in explanation, (
+                        "an ML-only flag must be labelled needs review, never high"
+                    )
+                    assert not flag.statistical_indices
 
                 # Check no banned phrases
                 from backend.pipeline.explain import check_banned_phrases
