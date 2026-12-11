@@ -1,7 +1,19 @@
 """Append-only Parquet time-series store for water quality indices.
 
 Schema: (waterbody_id, zone_id, date, scene_id, ndti, ndci, fai, texture_score, cloud_pct)
-Keyed by (waterbody_id, zone_id, date) — one row per zone per scene date.
+
+Keyed by (waterbody_id, zone_id, date, scene_id) — one row per zone per
+acquisition. The `scene_id` component is load-bearing, not redundant, and an
+earlier version of this docstring got it wrong by claiming the key was
+(waterbody_id, zone_id, date):
+
+* hussain-sagar straddles two Sentinel-2 tiles (T43QHV and T44QKE), so the
+  store legitimately holds two rows for the same (zone, date) with different
+  viewing geometry. 7,007 unique (zone_id, date) pairs expand to 13,307 rows.
+  Any join or dedup on (zone_id, date) alone fans out to 25,887 rows and
+  over-reports coverage by ~2x.
+* `zone_id` is only unique *within* a water body — `zone_0` exists in both
+  demo AOIs — so `waterbody_id` must travel with every join as well.
 """
 
 from __future__ import annotations
