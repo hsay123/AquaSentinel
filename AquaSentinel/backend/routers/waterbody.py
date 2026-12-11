@@ -168,10 +168,27 @@ async def get_waterbody_stats(waterbody_id: str):
                   else float(df.sort_values("date")[idx].iloc[-1]))
             for idx in ("ndti", "ndci", "fai", "texture_score")
         },
-        "texture_score_note": (
-            "Not available: texture_score is not computed by the current pipeline."
-        ),
+        "texture_score_note": _texture_note(df),
     }
+
+
+def _texture_note(df: pd.DataFrame) -> str:
+    """Explain a null texture value honestly, distinguishing the two causes.
+
+    Either the cache predates `indices.texture_anomaly` and needs
+    `scripts/backfill_texture.py`, or the newest scene simply had too little
+    water in the zone grid to produce a mean. Guessing wrong would send someone
+    to re-ingest gigabytes for a value that was never going to be there.
+    """
+    if "texture_score" not in df.columns or df["texture_score"].isna().all():
+        return (
+            "Not available: this cache predates texture computation. "
+            "Run: python -m backend.scripts.backfill_texture"
+        )
+    return (
+        "Null for the most recent observation: that scene had too few water "
+        "pixels in the zone grid to compute a zone mean."
+    )
 
 
 #: Summary is derived from ~467 Parquet partitions, so cache it briefly to keep
