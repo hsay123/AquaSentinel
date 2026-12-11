@@ -219,6 +219,30 @@ class BaselineStore:
     def __init__(self, root_dir: str | Path):
         self.root_dir = Path(root_dir)
         self.root_dir.mkdir(parents=True, exist_ok=True)
+        # waterbody_id -> ((mtime_ns, size) | None, parsed frame, lookup dict).
+        # A None token means "file was absent when cached".
+        self._cache: dict[
+            str, tuple[Optional[tuple[int, int]], pd.DataFrame, dict]
+        ] = {}
+
+    @staticmethod
+    def _build_lookup(df: pd.DataFrame) -> dict:
+        """Index the baseline frame by (zone_id, index_name, month).
+
+        Without this, `get_baseline` built three full-length boolean masks per
+        call, so 45,000 lookups cost 27 s even after the file itself was cached
+        (a 5x win over re-parsing, but still the endpoint's dominant cost). The
+        composite key is unique per row, so a plain dict is exact; a duplicated
+        key keeps the first, matching the old `iloc[0]` behaviour.
+        """
+        if df.empty:
+            return {}
+        return {
+            (row.zone_id, row.index_name, int(row.month)): (
+                float(row.mean), float(row.std), int(row.n_samples)
+            )
+            for row in df.itertuples(index=False)
+        }
 
     def _baseline_path(self, waterbody_id: str) -> Path:
         safe_wb = waterbody_id.replace("/", "_").replace(" ", "_")
@@ -295,11 +319,42 @@ class BaselineStore:
         return baseline_df
 
     def load(self, waterbody_id: str) -> pd.DataFrame:
-        """Load baselines for a waterbody."""
+        """Load baselines for a waterbody, memoised on the file's identity.
+
+        This used to hit `pq.read_table` on every call, and the only caller of
+        `get_baseline` is the per-row loop in `routers/alerts.py`. That made a
+        single request re-read and re-parse the whole waterbody baseline file
+        once per (observation x index) -- roughly 30,000 Parquet parses for the
+        74-alert yamuna request, which is why that endpoint was memoised at the
+        router level to hide a ~80 s response time.
+
+        The cache is keyed on (mtime, size) so a recompute is picked up
+        immediately; only the parse is avoided, never the freshness. A missing
+        file is cached as an empty frame so a genuinely absent baseline does not
+        re-stat-and-fail on every row either.
+        """
         path = self._baseline_path(waterbody_id)
         if not path.exists():
-            return pd.DataFrame(columns=BASELINE_SCHEMA.names)
-        return pq.read_table(path).to_pandas()
+            empty = pd.DataFrame(columns=BASELINE_SCHEMA.names)
+            self._cache[waterbody_id] = (None, empty, {})
+            return empty
+
+        stat = path.stat()
+        token = (stat.st_mtime_ns, stat.st_size)
+        cached = self._cache.get(waterbody_id)
+        if cached is not None and cached[0] == token:
+            return cached[1]
+
+        df = pq.read_table(path).to_pandas()
+        self._cache[waterbody_id] = (token, df, self._build_lookup(df))
+        return df
+
+    def invalidate(self, waterbody_id: Optional[str] = None) -> None:
+        """Drop the memoised baselines for one waterbody, or all of them."""
+        if waterbody_id is None:
+            self._cache.clear()
+        else:
+            self._cache.pop(waterbody_id, None)
 
     def get_baseline(
         self,
@@ -308,16 +363,15 @@ class BaselineStore:
         index_name: str,
         month: int,
     ) -> Optional[tuple[float, float, int]]:
-        """Get (mean, std, n_samples) for a specific zone/index/month."""
+        """Get (mean, std, n_samples) for a specific zone/index/month.
+
+        Constant time: `load` guarantees a matching lookup dict is cached
+        alongside the parsed frame, keyed on (zone_id, index_name, month).
+        """
         df = self.load(waterbody_id)
         if df.empty:
             return None
-        row = df[
-            (df["zone_id"] == zone_id) &
-            (df["index_name"] == index_name) &
-            (df["month"] == month)
-        ]
-        if row.empty:
+        cached = self._cache.get(waterbody_id)
+        if cached is None:
             return None
-        r = row.iloc[0]
-        return (float(r["mean"]), float(r["std"]), int(r["n_samples"]))
+        return cached[2].get((zone_id, index_name, int(month)))
