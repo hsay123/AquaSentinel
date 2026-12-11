@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from datetime import date
 from typing import Optional
@@ -11,6 +12,8 @@ import pandas as pd
 from sklearn.ensemble import IsolationForest
 
 from backend.pipeline.timeseries_store import BaselineStore, TimeseriesStore
+
+logger = logging.getLogger("aquasentinel.anomaly")
 
 
 @dataclass
@@ -44,6 +47,41 @@ class AnomalyFlag:
 
 # Default z-score threshold
 Z_THRESHOLD = 2.0
+
+#: Candidate index columns for the Isolation Forest, in priority order.
+#:
+#: This used to be a hardcoded four-element list, and `train_isolation_forest`
+#: did `history_df[[...]].dropna()` across all of them. Because `texture_score`
+#: was stored as None for every observation, that dropna() always produced an
+#: empty frame, the `len(clean) < 20` guard always fired, and the function
+#: returned None for every zone -- so the entire multivariate "needs review"
+#: branch of the fusion below was unreachable, and no alert was ever labelled
+#: `needs_review`. The list is now a preference order and the model is fitted on
+#: whichever subset is actually populated, so a missing index degrades the
+#: feature set instead of disabling the model.
+IF_FEATURE_CANDIDATES = ["ndti", "ndci", "fai", "texture_score"]
+
+#: Fewer usable feature columns than this and the "multivariate" claim is not
+#: worth making -- a 1-D Isolation Forest is just an outlier test.
+IF_MIN_FEATURES = 2
+
+#: Minimum clean rows required to fit. Isolation Forest is unsupervised, so this
+#: is purely a stability floor, not a statistical power requirement.
+IF_MIN_ROWS = 20
+
+
+def select_if_features(history_df: pd.DataFrame) -> list[str]:
+    """Pick the index columns that are actually usable in this history.
+
+    Returns the populated subset of `IF_FEATURE_CANDIDATES`, preferring the
+    documented order. Exposed so callers can report which features a fitted
+    model actually used instead of assuming all four.
+    """
+    return [
+        col
+        for col in IF_FEATURE_CANDIDATES
+        if col in history_df.columns and history_df[col].notna().sum() >= IF_MIN_ROWS
+    ]
 
 
 def compute_z_scores(
