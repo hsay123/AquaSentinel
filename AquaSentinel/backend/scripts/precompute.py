@@ -142,10 +142,34 @@ def _value(props: dict, band: str) -> Optional[float]:
 
     A zone that is mostly dry land must show as a gap, never as 0.0 -- the UI
     treats missing data as a visible gap by design.
+
+    Earth Engine only prefixes the reducer output with the band name when the
+    image has more than one band: reducing the 4-band `compute_all_indices`
+    image yields `ndti_mean` / `ndti_count`, but reducing a single-band image
+    yields a bare `mean` / `count`. Callers that reduce one band at a time (the
+    texture-only backfill) therefore hit the unprefixed form, and a strict
+    `f"{band}_mean"` lookup silently returns None for every zone -- which is
+    exactly how the backfill first reported `filled=0` with zero failures.
+
+    The unprefixed fallback is only taken when the property set carries no
+    prefixed keys at all, so it can never be ambiguous about which band it
+    belongs to.
     """
-    if (props.get(f"{band}_count") or 0) < MIN_PIXELS:
-        return None
-    return props.get(f"{band}_mean")
+    prefixed_count = f"{band}_count"
+    if prefixed_count in props:
+        if (props.get(prefixed_count) or 0) < MIN_PIXELS:
+            return None
+        return props.get(f"{band}_mean")
+
+    has_any_prefix = any(
+        k.endswith(("_count", "_mean", "_stdDev")) for k in props
+    )
+    if not has_any_prefix and "mean" in props:
+        if (props.get("count") or 0) < MIN_PIXELS:
+            return None
+        return props.get("mean")
+
+    return None
 
 
 def fetch_and_process_aoi(waterbody_id: str, config: dict) -> None:
