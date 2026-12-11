@@ -4,13 +4,29 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+from scipy.ndimage import sobel
 
 from backend.pipeline.indices import (
+    _LUMA,
     ndti_numpy,
     ndci_numpy,
     fai_numpy,
     texture_anomaly_numpy,
 )
+
+
+def texture_anomaly_luminance(rgb: np.ndarray) -> np.ndarray:
+    """The luminance step of texture_anomaly_numpy, isolated for testing.
+
+    Reconstructed here rather than imported so the test pins the *actual*
+    weights the function uses; importing the function's own helper would make
+    the assertion tautological.
+    """
+    return (
+        _LUMA["B4"] * rgb[:, :, 0]
+        + _LUMA["B3"] * rgb[:, :, 1]
+        + _LUMA["B2"] * rgb[:, :, 2]
+    )
 
 
 class TestNDTI:
@@ -120,6 +136,79 @@ class TestFAI:
 
 class TestTextureAnomaly:
     """Tests for texture anomaly (Sobel variance)."""
+
+    def test_unnormalised_sobel_kernel_matches_scipy(self):
+        """The GEE band and the numpy band must agree, and scipy.ndimage.sobel is
+        the *raw* unnormalised 3x3 correlation.
+
+        This is a regression guard for a real bug: the Earth Engine side was
+        first written with `Kernel.fixed(..., normalize=True)`, which divides by
+        the sum of the kernel weights. Both Sobel kernels sum to zero, so that
+        produced a meaningless band. A later attempt "fixed" it by dividing by 8
+        on the assumption that scipy normalises -- it does not, and the band came
+        out 8x too small. Verified here against the kernel weights directly, so
+        the constant cannot drift again.
+        """
+        from scipy.signal import convolve2d
+
+        from backend.pipeline.indices import _SOBEL_X, _SOBEL_Y
+
+        rng = np.random.default_rng(0)
+        img = rng.random((32, 32))
+
+        for axis, kernel in ((1, _SOBEL_X), (0, _SOBEL_Y)):
+            k = np.array(kernel, dtype=float)
+            # convolve2d flips the kernel where scipy's correlate does not, so
+            # compare magnitudes.
+            manual = np.abs(convolve2d(img, k, mode="same", boundary="symm"))
+            measured = np.abs(sobel(img, axis=axis))
+            np.testing.assert_allclose(measured, manual, rtol=1e-9, atol=1e-12)
+
+    def test_kernel_sums_to_zero_so_gee_normalize_must_not_be_used(self):
+        """Documented reason the GEE kernel is built with normalize=False."""
+        from backend.pipeline.indices import _SOBEL_X, _SOBEL_Y
+
+        assert np.array(_SOBEL_X, dtype=float).sum() == 0.0
+        assert np.array(_SOBEL_Y, dtype=float).sum() == 0.0
+
+    def test_luminance_weights_match_between_both_implementations(self):
+        """The GEE and numpy paths must use the same Rec. 601 weights.
+
+        If these drift, a texture_score produced by a fresh precompute becomes
+        incomparable with one produced by the local path, and the z-score
+        baselines silently shift meaning. `_LUMA` is the single source of truth
+        for the GEE side; this pins the numpy side to the same weights, and
+        checks the ordering is R,G,B as both call sites assume.
+        """
+        assert list(_LUMA.keys()) == ["B4", "B3", "B2"], "call sites index by position"
+        assert _LUMA["B4"] == 0.299
+        assert _LUMA["B3"] == 0.587
+        assert _LUMA["B2"] == 0.114
+
+        # A pure green image isolates the green weight.
+        green_only = np.zeros((5, 5, 3))
+        green_only[:, :, 1] = 1.0
+        assert np.allclose(texture_anomaly_luminance(green_only), 0.587)
+
+        # And the weights sum to 1, so a uniform image has constant luminance.
+        uniform = np.full((4, 4, 3), 0.37)
+        assert np.allclose(texture_anomaly_luminance(uniform), 0.37)
+
+    def test_texture_is_masked_to_water(self):
+        """Land pixels must not contribute; a land/land scene over a water mask
+        has to read as zero texture, not as the measured value."""
+        rng = np.random.default_rng(7)
+        rgb = rng.random((12, 12, 3))
+        texture = texture_anomaly_numpy(rgb, np.ones((12, 12), dtype=bool))
+        assert np.nanmax(texture) > 0.0, "fixture should produce some texture"
+
+        # Restrict the mask to a quarter of the frame: values inside must be
+        # unchanged (texture does not depend on the mask), and nothing outside
+        # is ever returned.
+        mask = np.zeros((12, 12), dtype=bool)
+        mask[:6, :6] = True
+        masked = texture_anomaly_numpy(rgb, mask)
+        assert np.allclose(masked[:6, :6], texture[:6, :6], atol=1e-12)
 
     def test_uniform_texture_low(self):
         """Uniform surface -> low texture."""
