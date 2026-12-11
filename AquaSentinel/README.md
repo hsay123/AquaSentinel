@@ -8,6 +8,8 @@ A hackathon prototype built on Sentinel-2 L2A imagery via Google Earth Engine. F
 
 - **Water body detection**: MNDWI + per-scene Otsu thresholding (not fixed threshold)
 - **4 spectral indices**: NDTI (turbidity), NDCI (chlorophyll-a), FAI (floating algae), Texture anomaly (surface disturbances)
+  - *Caches built before `indices.texture_anomaly` existed have a null texture column.
+    Populate one with `python -m backend.scripts.backfill_texture`.*
 - **Seasonal baseline**: Rolling mean ± 2σ per zone, per calendar month
 - **Anomaly detection**: Z-score (statistical, high confidence) + Isolation Forest (multivariate, needs review)
 - **Explainability**: Template-grounded explanations with banned-phrase enforcement
@@ -109,8 +111,31 @@ This fetches real Sentinel-2 data for both demo AOIs over their full baseline wi
 | GET | `/waterbodies/{id}/timeseries` | Time series for zone/index |
 | GET | `/alerts` | Alert feed for water body |
 | GET | `/alerts/{id}/evidence` | Evidence images |
+| GET | `/predict/model` | Model card for the supervised anomaly predictor |
+| POST | `/predict/score` | Score observations (send a whole acquisition for scene context) |
+| GET | `/predict/waterbody/{id}` | Score all cached observations, with rule-coverage accounting |
+| GET | `/predict/zone/{id}/{zone_id}` | Per-date anomaly probabilities for one zone |
 | POST | `/waterbodies` | Register new water body (admin) |
 | POST | `/ingest/run` | Trigger ingestion (demo: reads cache; live: calls GEE) |
+
+## Supervised Anomaly Prediction
+
+A pooled classifier scores any observation with a calibrated anomaly
+probability, including the ~11% of rows the `|z|>2` rule cannot score at all.
+
+```bash
+python -m backend.scripts.train_predictor
+```
+
+Headline metric (5-fold GroupKFold over brand-new acquisitions): **average
+precision 0.297, precision 0.514 at 3.65% prevalence (~14x lift over random)**.
+
+It is trained against the `|z|>2` rule's own output, so it is **rule distillation
+plus generalization, not contaminant detection** — see
+[PREDICTION.md](PREDICTION.md) for the full caveats, the three leakage modes that
+had to be designed out, and a list of data problems found and fixed along the way
+(including that `texture_score` was never computed by the ingestion pipeline, and
+that no documented demo event is in the cache).
 
 ## Project Structure
 
