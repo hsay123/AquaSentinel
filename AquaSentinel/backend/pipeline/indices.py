@@ -309,8 +309,13 @@ def compute_all_indices(img: ee.Image, water_mask: ee.Image) -> ee.Image:
         water_mask: Binary water mask (1 = water)
 
     Returns:
-        ee.Image with bands: ndti, ndci, fai, texture (texture is placeholder,
-        computed locally in the pipeline, not on GEE)
+        ee.Image with bands: ndti, ndci, fai, texture_score
+
+    All four are computed server-side so a single `reduceRegions` call per
+    scene aggregates every index over every zone. `texture_score` used to be a
+    local-only placeholder and was stored as None, which left the fourth index
+    empty in the cache and made `anomaly.train_isolation_forest` unable to ever
+    fit a model.
     """
     # Apply water mask to all bands
     masked = img.updateMask(water_mask)
@@ -318,6 +323,12 @@ def compute_all_indices(img: ee.Image, water_mask: ee.Image) -> ee.Image:
     ndti_band = ndti(masked)
     ndci_band = ndci(masked)
     fai_band = fai(masked)
+    # The texture band convolves the *unmasked-by-water* luminance and then
+    # applies the water mask itself. Masking first would zero the very
+    # reflectance steps at the water/land boundary that the gradient is
+    # measuring, and would leave NaN borders that the zone mean cannot use.
+    texture_band = texture_anomaly(img, water_mask)
 
-    # Combine into multi-band image
-    return ee.Image.cat([ndti_band, ndci_band, fai_band]).rename(["ndti", "ndci", "fai"])
+    return ee.Image.cat([ndti_band, ndci_band, fai_band, texture_band]).rename(
+        ["ndti", "ndci", "fai", "texture_score"]
+    )
