@@ -163,10 +163,15 @@ AquaSentinel/
 │   │   ├── anomaly.py     # Z-score + IsolationForest
 │   │   ├── alerts.py      # Alert objects + evidence
 │   │   └── explain.py     # Template explanations
-│   ├── scripts/precompute.py  # Build demo cache
+│   ├── scripts/
+│   │   ├── precompute.py       # Build demo cache from GEE
+│   │   ├── backfill_texture.py # Fill texture_score into an existing cache
+│   │   └── train_predictor.py  # Train the supervised anomaly classifier
 │   └── tests/
 │       ├── conftest.py
 │       ├── test_indices.py
+│       ├── test_timeseries_store.py
+│       ├── test_prediction.py
 │       └── test_integration.py
 └── frontend/
     ├── src/
@@ -196,21 +201,34 @@ AquaSentinel/
 
 ```bash
 # from the repo root
-# Unit tests (no GEE needed)
-venv/bin/python -m pytest backend/tests/test_indices.py -v
+# Unit tests (no GEE needed, no cache needed)
+venv/bin/python -m pytest backend/tests/test_indices.py \
+                            backend/tests/test_timeseries_store.py \
+                            backend/tests/test_prediction.py -v
 
-# Integration tests (require precomputed cache)
-venv/bin/python -m pytest backend/tests/test_integration.py -v -m integration
+# Integration tests (require the precomputed cache)
+venv/bin/python -m pytest backend/tests/test_integration.py -v
+
+# Everything
+venv/bin/python -m pytest backend/tests/ -q
 ```
+
+Current status: **49 passed, 1 skipped, 0 failed.** The `integration` marker is
+registered in `pytest.ini`.
 
 ## Demo Script (3 minutes)
 
 1. **Open dashboard** → Shows 2 water bodies with status chips
 2. **Click Yamuna River** → Map centers on Delhi reach, zone grid colored by severity
-3. **Click red zone (zone_2)** → Time series panel opens with 4 small-multiple charts
-4. **Observe NDCI/FAI spike** at 2023-09-10 (foam event) with red flagged point outside baseline band
-5. **Click alert card** in feed → Opens detail with explanation: *"Surface texture anomaly is 2.8σ above baseline... consistent with foam/surface disturbance"*
+3. **Click red zone (zone_97)** → Time series panel opens with 4 small-multiple charts
+4. **Observe NDCI excursion** at 2023-10-01 (+2.7σ), red flagged point outside the baseline band
+5. **Click alert card** in feed → Opens detail with explanation: *"Chlorophyll index (NDCI) is 2.7 standard deviations above the seasonal baseline for October in zone_97, consistent with elevated chlorophyll relative to this zone's own October history. Confidence: High (statistical)."*
 6. **Point to persistent banner** at bottom: *"AquaSentinel flags optically observable satellite anomalies to prioritize sites for ground investigation. It does not replace laboratory water testing."*
+
+Note: the demo walks **real cached observations**, not the documented events in
+`DEMO_AOIS.md`. None of those events has a same-day Sentinel-2 acquisition in
+the cache, so there is no 2023-09-10 foam observation to show. See
+[PREDICTION.md](PREDICTION.md).
 
 ## Data Honesty (Hard Constraints)
 
